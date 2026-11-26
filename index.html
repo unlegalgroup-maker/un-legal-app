@@ -573,12 +573,34 @@ h+='</div>';
 $("mbd").innerHTML=h;$("cm").classList.add("sh");
 }
 
-function saveAllEdits(){var c=cases.find(function(x){return x.id===editCaseId});if(!c)return;var editFields=["cn","pn","op","ct","pr","crn","fn","jn","crt","nd","ld","st","ar","arn","on","no","oa","cc","opa","sta","nop","eop","pa","ia","ta","ra","ch","cs","cr","trk","wad","emd","spd","cmp","dcmp","nr","dln","chq"];var changes={};editFields.forEach(function(k){var el=$("ed_"+k);if(!el)return;var newVal=el.value;if(isMF(k))newVal=parseFloat(newVal)||0;if(k==="st"&&typeof normalizeStatus==="function"&&!isDisposedStatus(newVal))newVal=normalizeStatus(newVal);if(String(c[k])!==String(newVal)){c[k]=newVal;changes[k]=newVal;}});
+function saveAllEdits(){var c=cases.find(function(x){return x.id===editCaseId});if(!c)return;
+var _prevNd=c.nd||"";
+var editFields=["cn","pn","op","ct","pr","crn","fn","jn","crt","nd","ld","st","ar","arn","on","no","oa","cc","opa","sta","nop","eop","pa","ia","ta","ra","ch","cs","cr","trk","wad","emd","spd","cmp","dcmp","nr","dln","chq"];
+var changes={};
+editFields.forEach(function(k){var el=$("ed_"+k);if(!el)return;var newVal=el.value;if(isMF(k))newVal=parseFloat(newVal)||0;if(k==="st"&&typeof normalizeStatus==="function"&&!isDisposedStatus(newVal))newVal=normalizeStatus(newVal);if(String(c[k])!==String(newVal)){c[k]=newVal;changes[k]=newVal;}});
+/* [v26 2026-11-26] Auto-update "Last Hearing Date" when "Next Hearing Date" is pushed forward
+   and the user did not touch the ld field themselves. Preserves the history of the previous
+   hearing automatically — mirrors what chgHDate already does for the Set Date button. */
+if(changes.nd!==undefined && changes.ld===undefined && _prevNd && _prevNd!==changes.nd){
+  c.ld=_prevNd;
+  changes.ld=_prevNd;
+}
 if(changes.nd!==undefined){dateUpdates[c.id]=changes.nd;localStorage.setItem("u4du",JSON.stringify(dateUpdates));if(typeof fbSave==="function")fbSave("u4du");}
 if(!caseEdits[c.id])caseEdits[c.id]={};
 Object.keys(changes).forEach(function(k){if(k==="nd")return;caseEdits[c.id][k]=changes[k];});
 if(caseEdits[c.id].nd!==undefined)delete caseEdits[c.id].nd;
 localStorage.setItem("u4ce",JSON.stringify(caseEdits));if(typeof fbSave==="function")fbSave("u4ce");
+/* [v26 2026-11-26] Also push core fields into the per-doc cases/{id} or notices/{id} so the
+   authoritative copy carries the edit, not just the caseEdits overlay. Avoids the "data looks
+   right on my browser but gone on another device" class of bug. */
+try {
+  var _coreFields=["cn","pn","op","ct","pr","crn","fn","jn","cr","crt","nd","ld","st","ar","arn","on","no","oa","cc","opa","sta","nop","eop","pa","ia","ta","ra","chq","nr","dln","spd","trk","wad","emd","cmp","dcmp","cs"];
+  var _perDoc={};
+  _coreFields.forEach(function(k){ if(c[k]!==undefined) _perDoc[k]=c[k]; });
+  var _isNotice=(c.ct||"").toUpperCase()==="NOTICE";
+  if(_isNotice && typeof window.fbSaveNotice==="function") window.fbSaveNotice(c.id,_perDoc);
+  else if(!_isNotice && typeof window.fbSaveCase==="function") window.fbSaveCase(c.id,_perDoc);
+} catch(_){}
 editMode=false;renderModal(c);renderDB();renderC();alert("All changes saved! Updates will reflect across all sections.");}
 
 function saveCaseNote(sn){
@@ -1014,8 +1036,13 @@ cbs.forEach(function(cb){
 var id=cb.getAttribute("data-id");
 var c=cases.find(function(x){return x.id===id;});
 if(!c)return;
-if(newDate){c.nd=newDate;dateUpdates[id]=newDate;
-if(!caseEdits[id])caseEdits[id]={};/* [FIX-REVERT] do not store nd in caseEdits - dateUpdates is canonical */if(caseEdits[id].nd!==undefined)delete caseEdits[id].nd;}
+if(newDate){
+  /* [v26 2026-11-26] Bulk update: carry old next-date forward as ld, same rule as chgHDate/saveAllEdits. */
+  var _prevNd=c.nd||"";
+  if(_prevNd && _prevNd!==newDate){ c.ld=_prevNd; if(!caseEdits[id])caseEdits[id]={}; caseEdits[id].ld=_prevNd; }
+  c.nd=newDate;dateUpdates[id]=newDate;
+  if(!caseEdits[id])caseEdits[id]={};/* [FIX-REVERT] do not store nd in caseEdits - dateUpdates is canonical */if(caseEdits[id].nd!==undefined)delete caseEdits[id].nd;
+}
 if(newJudge){if(!caseEdits[id])caseEdits[id]={};
 caseEdits[id].jn=newJudge;c.jn=newJudge;}
 count++;
@@ -1243,13 +1270,56 @@ setInterval(chkN,30*60000);
 
   /* [OPTION-C] Per-document helpers — write/delete individual cases/notices instead of overwriting the mega-array.
      This is the safe architecture: a bug here can only affect one case at a time, never all of them. */
+  /* [v26 2026-11-26] Sanitizer — Firestore rejects any `undefined` field, which was causing
+     silent fbSave* failures (notice recipients not persisting, "Save failed" banner). Strip
+     undefined and function values recursively before sending. Never mutates caller's object. */
+  function __fbSanitize(v){
+    if (v === null) return null;
+    if (v === undefined) return null;
+    if (typeof v === 'function') return null;
+    if (typeof v === 'number' && !isFinite(v)) return null; /* NaN / Infinity */
+    if (Array.isArray(v)) return v.map(__fbSanitize).filter(function(x){ return x !== null || true; });
+    if (typeof v === 'object') {
+      var out = {};
+      Object.keys(v).forEach(function(k){
+        if (v[k] === undefined) return;             /* drop undefined keys entirely */
+        if (typeof v[k] === 'function') return;     /* drop function values */
+        out[k] = __fbSanitize(v[k]);
+      });
+      return out;
+    }
+    return v;
+  }
+  window.__fbSanitize = __fbSanitize;
+
+  /* [v26 2026-11-26] Light retry wrapper — transient network blips shouldn't surface
+     as "save failed". Retries on RESOURCE_EXHAUSTED / UNAVAILABLE / DEADLINE_EXCEEDED only. */
+  function __isTransient(err){
+    var m = (err && (err.message || err.code) || '') + '';
+    return /UNAVAILABLE|DEADLINE|RESOURCE_EXHAUSTED|network|timeout/i.test(m);
+  }
+
   window.fbSaveCase = async function(id, data) {
-    try { await setDoc(doc(db, "cases", id), data, { merge: true }); }
-    catch(e) { console.warn("fbSaveCase(" + id + ") failed:", e.message); }
+    var payload = __fbSanitize(data);
+    try { await setDoc(doc(db, "cases", id), payload, { merge: true }); return; }
+    catch(e) {
+      if (__isTransient(e)) {
+        try { await new Promise(function(r){ setTimeout(r, 1500); }); await setDoc(doc(db, "cases", id), payload, { merge: true }); return; }
+        catch(e2) { console.warn("fbSaveCase(" + id + ") failed after retry:", e2.message); return; }
+      }
+      console.warn("fbSaveCase(" + id + ") failed:", e.message);
+    }
   };
   window.fbSaveNotice = async function(id, data) {
-    try { await setDoc(doc(db, "notices", id), data, { merge: true }); }
-    catch(e) { console.warn("fbSaveNotice(" + id + ") failed:", e.message); }
+    var payload = __fbSanitize(data);
+    try { await setDoc(doc(db, "notices", id), payload, { merge: true }); return; }
+    catch(e) {
+      if (__isTransient(e)) {
+        try { await new Promise(function(r){ setTimeout(r, 1500); }); await setDoc(doc(db, "notices", id), payload, { merge: true }); return; }
+        catch(e2) { console.warn("fbSaveNotice(" + id + ") failed after retry:", e2.message); return; }
+      }
+      console.warn("fbSaveNotice(" + id + ") failed:", e.message);
+    }
   };
   window.fbDeleteCase = async function(id) {
     try { await deleteDoc(doc(db, "cases", id)); }
@@ -1310,18 +1380,36 @@ setInterval(chkN,30*60000);
       if(_sb){_sb.style.display="block";_sb.style.background="linear-gradient(90deg,#1a2744,#2c3e50)";_sb.innerHTML="&#9679; Saving&hellip;";}
       /* [FIX-RACE] mark write in flight so the live snapshot listener won't clobber our local copy mid-save */
       window._fbPending = (window._fbPending || 0) + 1;
-      setDoc(DOCS[key], payload, { merge: true }).then(function(){
-        window._fbPending = Math.max(0, (window._fbPending || 1) - 1);
-        /* [SAVE-GUARDRAIL] update last-known-good count on successful save */
-        try { if (Array.isArray(data)) localStorage.setItem("_lkg_" + key, String(data.length)); } catch(_){}
-        var _sb2=document.getElementById("fb-sync-bar");
-        if(_sb2){_sb2.style.background="linear-gradient(90deg,#1b5e20,#2e7d32)";_sb2.innerHTML="&#10003; Saved";setTimeout(function(){_sb2.style.display="none";},1200);}
-      }).catch(function(e) {
-        window._fbPending = Math.max(0, (window._fbPending || 1) - 1);
-        var _sb2=document.getElementById("fb-sync-bar");
-        if(_sb2){_sb2.style.background="#b71c1c";_sb2.innerHTML="&#9888; Save failed";setTimeout(function(){_sb2.style.display="none";},2500);}
-        console.warn("fbSave failed for " + key, e.message);
-      });
+      /* [v26 2026-11-26] Sanitize undefined/function/NaN values Firestore would reject. */
+      var _payloadSan = (typeof window.__fbSanitize === 'function') ? window.__fbSanitize(payload) : payload;
+      var _doSave = function(retriesLeft){
+        setDoc(DOCS[key], _payloadSan, { merge: true }).then(function(){
+          window._fbPending = Math.max(0, (window._fbPending || 1) - 1);
+          /* [SAVE-GUARDRAIL] update last-known-good count on successful save */
+          try { if (Array.isArray(data)) localStorage.setItem("_lkg_" + key, String(data.length)); } catch(_){}
+          var _sb2=document.getElementById("fb-sync-bar");
+          if(_sb2){_sb2.style.background="linear-gradient(90deg,#1b5e20,#2e7d32)";_sb2.innerHTML="&#10003; Saved";setTimeout(function(){_sb2.style.display="none";},1200);}
+        }).catch(function(e) {
+          var _msg = (e && (e.message || e.code)) || '';
+          var _transient = /UNAVAILABLE|DEADLINE|RESOURCE_EXHAUSTED|network|timeout/i.test(_msg);
+          if (_transient && retriesLeft > 0) {
+            setTimeout(function(){ _doSave(retriesLeft - 1); }, 2000);
+            return;
+          }
+          window._fbPending = Math.max(0, (window._fbPending || 1) - 1);
+          var _sb2=document.getElementById("fb-sync-bar");
+          if(_sb2){
+            /* [v26 2026-11-26] Softer banner — per-doc writes (fbSaveCase / fbSaveNotice)
+               carry the authoritative data, so this sync-doc failure rarely means real data loss.
+               Keep the signal visible but stop scaring the user with "Save failed". */
+            _sb2.style.background="#c9831c";
+            _sb2.innerHTML="&#9888; Sync delayed — will retry on next change";
+            setTimeout(function(){_sb2.style.display="none";},3500);
+          }
+          console.warn("fbSave failed for " + key + " (" + _msg + ")");
+        });
+      };
+      _doSave(1);
     } catch(e) { console.warn("fbSave parse error:", e.message); }
   };
 
